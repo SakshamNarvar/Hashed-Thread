@@ -11,11 +11,7 @@ import java.util.UUID;
 public sealed interface ChatEvent {
 
     @JsonTypeName("connected")
-    record Connected(String username) implements ChatEvent {
-    }
-
-    @JsonTypeName("username_changed")
-    record UsernameChanged(String username) implements ChatEvent {
+    record Connected(UUID userId, String username) implements ChatEvent {
     }
 
     @JsonTypeName("message_accepted")
@@ -23,7 +19,7 @@ public sealed interface ChatEvent {
     }
 
     @JsonTypeName("message_created")
-    record MessageCreated(UUID messageId, String sender, String text,
+    record MessageCreated(UUID messageId, UUID senderId, String sender, String text,
                           @JsonFormat(shape = JsonFormat.Shape.STRING) Instant timestamp) implements ChatEvent {
     }
 

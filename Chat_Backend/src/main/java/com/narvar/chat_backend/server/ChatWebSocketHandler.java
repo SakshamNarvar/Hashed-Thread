@@ -2,7 +2,9 @@ package com.narvar.chat_backend.server;
 
 import com.narvar.chat_backend.dto.ChatEvent;
 import com.narvar.chat_backend.dto.ChatRequest;
+import com.narvar.chat_backend.dto.UserProfile;
 import com.narvar.chat_backend.repository.ChatMessageRepository;
+import com.narvar.chat_backend.repository.UserProfileRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
@@ -10,6 +12,7 @@ import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
+import org.springframework.web.util.UriComponentsBuilder;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -26,15 +29,12 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.regex.Pattern;
 
 @Slf4j
 @Component
 class ChatWebSocketHandler extends TextWebSocketHandler {
 
     private static final int MAX_MESSAGE_SIZE = 4096;
-    private static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9_-]{1,24}");
-    private static final Pattern GUEST_USERNAME = Pattern.compile("guest-[0-9]+", Pattern.CASE_INSENSITIVE);
     private static final JsonMapper JSON = JsonMapper.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
@@ -46,18 +46,36 @@ class ChatWebSocketHandler extends TextWebSocketHandler {
             .build();
 
     private final ChatMessageRepository messages;
+    private final UserProfileRepository profiles;
     private final Map<String, Connection> connections = new HashMap<>();
-    private long nextGuest = 1;
 
-    ChatWebSocketHandler(ChatMessageRepository messages) {
+    ChatWebSocketHandler(ChatMessageRepository messages, UserProfileRepository profiles) {
         this.messages = messages;
+        this.profiles = profiles;
     }
 
     @Override
-    public synchronized void afterConnectionEstablished(WebSocketSession session) {
+    public void afterConnectionEstablished(WebSocketSession session) throws IOException {
+        String userId = UriComponentsBuilder.fromUri(session.getUri()).build().getQueryParams().getFirst("userId");
+        UUID profileId;
+        try {
+            profileId = userId == null ? null : UUID.fromString(userId);
+        } catch (IllegalArgumentException invalidId) {
+            session.close(CloseStatus.POLICY_VIOLATION.withReason("Invalid profile ID"));
+            return;
+        }
+        UserProfile profile = profileId == null ? null : profiles.findById(profileId).orElse(null);
+        if (profile == null) {
+            session.close(CloseStatus.POLICY_VIOLATION.withReason("Select an existing profile"));
+            return;
+        }
         session.setTextMessageSizeLimit(MAX_MESSAGE_SIZE);
-        Connection connection = new Connection(session, "guest-" + nextGuest++);
-        connection.send(JSON.writeValueAsString(new ChatEvent.Connected(connection.username)));
+        addConnection(session, profile);
+    }
+
+    private synchronized void addConnection(WebSocketSession session, UserProfile profile) {
+        Connection connection = new Connection(session, profile);
+        connection.send(JSON.writeValueAsString(new ChatEvent.Connected(profile.userId(), profile.username())));
         connections.put(session.getId(), connection);
         connection.writer.start();
     }
@@ -92,23 +110,9 @@ class ChatWebSocketHandler extends TextWebSocketHandler {
         String acknowledgment = JSON.writeValueAsString(
                 new ChatEvent.MessageAccepted(messageId));
         String message = JSON.writeValueAsString(
-                new ChatEvent.MessageCreated(messageId, sender.username, text, timestamp));
+                new ChatEvent.MessageCreated(messageId, sender.profile.userId(), sender.profile.username(), text, timestamp));
         sender.send(acknowledgment);
         connections.values().forEach(connection -> connection.send(message));
-    }
-
-    private synchronized void changeUsername(Connection requester, String username) {
-        if (username == null || !USERNAME.matcher(username).matches()) {
-            requester.sendError("invalid_username", "Use 1 to 24 letters, digits, underscores, or hyphens.");
-        } else if (GUEST_USERNAME.matcher(username).matches()) {
-            requester.sendError("reserved_username", "Names like guest-1 are assigned by the server.");
-        } else if (connections.values().stream().anyMatch(
-                connection -> connection != requester && connection.username.equalsIgnoreCase(username))) {
-            requester.sendError("username_taken", "That username is already in use.");
-        } else {
-            requester.username = username;
-            requester.send(JSON.writeValueAsString(new ChatEvent.UsernameChanged(username)));
-        }
     }
 
     private synchronized Connection getConnection(WebSocketSession session) {
@@ -121,15 +125,15 @@ class ChatWebSocketHandler extends TextWebSocketHandler {
 
     private final class Connection {
         private final WebSocketSession session;
-        private String username;
+        private final UserProfile profile;
         // A single writer serializes sends and keeps socket I/O out of the room lock.
         private final BlockingQueue<String> outgoing = new ArrayBlockingQueue<>(256);
         private final AtomicBoolean stopping = new AtomicBoolean();
         private final Thread writer;
 
-        Connection(WebSocketSession session, String username) {
+        Connection(WebSocketSession session, UserProfile profile) {
             this.session = session;
-            this.username = username;
+            this.profile = profile;
             writer = Thread.ofVirtual().unstarted(this::writeMessages);
         }
 
@@ -146,10 +150,10 @@ class ChatWebSocketHandler extends TextWebSocketHandler {
                 sendError("invalid_request", "Expected a JSON object.");
                 return;
             }
-            switch (request.type()) {
-                case "send_message" -> saveAndPublish(request.text());
-                case "username_change" -> changeUsername(this, request.text());
-                case null, default -> sendError("unsupported_type", "Expected type send_message or username_change.");
+            if ("send_message".equals(request.type())) {
+                saveAndPublish(request.text());
+            } else {
+                sendError("unsupported_type", "Expected type send_message.");
             }
         }
 
@@ -161,7 +165,7 @@ class ChatWebSocketHandler extends TextWebSocketHandler {
             UUID messageId = UUID.randomUUID();
             Instant timestamp;
             try {
-                timestamp = messages.save(messageId, username, text);
+                timestamp = messages.save(messageId, profile.userId(), text);
             } catch (DataAccessException failure) {
                 log.warn("Could not save chat message {}: {}", messageId, failure.getClass().getSimpleName());
                 sendError("storage_error", "Could not save the message.");
