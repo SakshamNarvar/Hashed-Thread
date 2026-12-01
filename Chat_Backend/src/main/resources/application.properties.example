@@ -1,0 +1,9 @@
+spring.application.name=Chat_Backend
+spring.datasource.url=${CHAT_DB_URL}
+spring.datasource.username=${CHAT_DB_USER}
+spring.datasource.password=${CHAT_DB_PASSWORD}
+
+chat.host=127.0.0.1
+chat.port=9000
+server.address=${chat.host}
+server.port=${chat.port}
